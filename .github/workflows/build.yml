@@ -1,0 +1,652 @@
+name: Build Hold Lite
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '9.2.1' }
+
+      - name: Generate source
+        run: |
+          mkdir -p src/main/java/id/holdlite/mixin src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'holdlite'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2G
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins { id 'fabric-loom' version '1.14-SNAPSHOT' }
+          version = '1.1.0'
+          group = 'id.holdlite'
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.18.1'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.1+1.21.11'
+          }
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 21
+              options.encoding = 'UTF-8'
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "holdlite",
+            "version": "1.1.0",
+            "name": "Hold Lite",
+            "environment": "client",
+            "entrypoints": { "client": ["id.holdlite.HoldLite"] },
+            "mixins": ["holdlite.mixins.json"],
+            "depends": { "fabricloader": ">=0.18.1", "minecraft": "1.21.11", "fabric-api": "*" }
+          }
+          EOF
+
+          cat > src/main/resources/holdlite.mixins.json <<'EOF'
+          {
+            "required": true,
+            "package": "id.holdlite.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["HandMixin", "OutlineMixin", "XpMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/Config.java <<'EOF'
+          package id.holdlite;
+
+          import com.google.gson.Gson;
+          import java.nio.file.*;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          public class Config {
+              public static Config I = new Config();
+              public boolean hand = true, sway = true, jade = true, fps = true;
+              public boolean block3d = true, rainbow = true, rgbXp = true;
+              // [main/off][all/item/empty][x, y, z, scale, pitch, yaw, roll]
+              public float[][][] p = new float[2][3][];
+
+              private static Path file() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("holdlite.json");
+              }
+
+              public static float[] defaults() {
+                  return new float[]{0, 0, 0, 1, 0, 0, 0};
+              }
+
+              public static void load() {
+                  try {
+                      if (Files.exists(file())) I = new Gson().fromJson(Files.readString(file()), Config.class);
+                  } catch (Exception e) {
+                      I = new Config();
+                  }
+                  for (int h = 0; h < 2; h++)
+                      for (int c = 0; c < 3; c++)
+                          if (I.p[h][c] == null) I.p[h][c] = defaults();
+              }
+
+              public static void save() {
+                  try {
+                      Files.writeString(file(), new Gson().toJson(I));
+                  } catch (Exception ignored) {}
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/HoldLite.java <<'EOF'
+          package id.holdlite;
+
+          import com.mojang.blaze3d.platform.InputConstants;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.client.KeyMapping;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.component.DataComponents;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.core.registries.Registries;
+          import net.minecraft.resources.Identifier;
+          import net.minecraft.tags.TagKey;
+          import net.minecraft.world.entity.EquipmentSlot;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.entity.player.Inventory;
+          import net.minecraft.world.inventory.ClickType;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.world.phys.BlockHitResult;
+          import net.minecraft.world.phys.EntityHitResult;
+          import net.minecraft.world.phys.HitResult;
+
+          public class HoldLite implements ClientModInitializer {
+              private static final TagKey<Item> SPEARS =
+                      TagKey.create(Registries.ITEM, Identifier.withDefaultNamespace("spears"));
+              private int lastSlot = -1;
+
+              @Override
+              public void onInitializeClient() {
+                  Config.load();
+                  KeyMapping.Category cat = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("holdlite", "main"));
+                  KeyMapping menu = key("menu", InputConstants.KEY_U, cat);
+                  KeyMapping items = key("items", InputConstants.KEY_O, cat);
+                  KeyMapping elytra = key("elytra", InputConstants.KEY_G, cat);
+                  KeyMapping spear = key("spear", InputConstants.KEY_V, cat);
+
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (menu.consumeClick()) mc.setScreen(new SettingsScreen());
+                      while (items.consumeClick()) mc.setScreen(new ItemsScreen());
+                      while (elytra.consumeClick()) swapElytra(mc);
+                      while (spear.consumeClick()) swapSpear(mc);
+                  });
+
+                  HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("holdlite", "hud"),
+                          (g, delta) -> hud(g));
+              }
+
+              private static KeyMapping key(String name, int code, KeyMapping.Category cat) {
+                  return KeyBindingHelper.registerKeyBinding(
+                          new KeyMapping("key.holdlite." + name, InputConstants.Type.KEYSYM, code, cat));
+              }
+
+              private static void click(Minecraft mc, int slot, int button, ClickType type) {
+                  mc.gameMode.handleInventoryMouseClick(mc.player.inventoryMenu.containerId, slot, button, type, mc.player);
+              }
+
+              private static void msg(Minecraft mc, String text) {
+                  mc.player.displayClientMessage(net.minecraft.network.chat.Component.literal(text), true);
+              }
+
+              private void swapElytra(Minecraft mc) {
+                  if (mc.player == null || mc.player.containerMenu != mc.player.inventoryMenu) return;
+                  boolean wearing = mc.player.getItemBySlot(EquipmentSlot.CHEST).is(Items.ELYTRA);
+                  Inventory inv = mc.player.getInventory();
+                  for (int i = 0; i < 36; i++) {
+                      ItemStack s = inv.getItem(i);
+                      var eq = s.get(DataComponents.EQUIPPABLE);
+                      boolean match = wearing
+                              ? eq != null && eq.slot() == EquipmentSlot.CHEST && !s.is(Items.ELYTRA)
+                              : s.is(Items.ELYTRA);
+                      if (!match) continue;
+                      int slot = i < 9 ? 36 + i : i;
+                      click(mc, slot, 0, ClickType.PICKUP);
+                      click(mc, 6, 0, ClickType.PICKUP);
+                      click(mc, slot, 0, ClickType.PICKUP);
+                      msg(mc, wearing ? "Chestplate dipakai" : "Elytra dipakai");
+                      return;
+                  }
+                  msg(mc, wearing ? "Tidak ada chestplate" : "Tidak ada elytra");
+              }
+
+              private void swapSpear(Minecraft mc) {
+                  if (mc.player == null || mc.player.containerMenu != mc.player.inventoryMenu) return;
+                  Inventory inv = mc.player.getInventory();
+                  int current = inv.getSelectedSlot();
+                  if (inv.getItem(current).is(SPEARS)) {
+                      if (lastSlot >= 0) inv.setSelectedSlot(lastSlot);
+                      return;
+                  }
+                  for (int i = 0; i < 36; i++) {
+                      if (!inv.getItem(i).is(SPEARS)) continue;
+                      lastSlot = current;
+                      if (i < 9) inv.setSelectedSlot(i);
+                      else click(mc, i, current, ClickType.SWAP);
+                      return;
+                  }
+                  msg(mc, "Tidak ada spear");
+              }
+
+              private static void hud(GuiGraphics g) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (mc.player == null || mc.options.hideGui || mc.getDebugOverlay().showDebugScreen()) return;
+                  if (Config.I.fps) g.drawString(mc.font, "FPS: " + mc.getFps(), 4, 4, 0xFF55FF55, true);
+                  if (!Config.I.jade || mc.screen != null || mc.hitResult == null) return;
+
+                  String name, info, ns;
+                  ItemStack icon = ItemStack.EMPTY;
+                  if (mc.hitResult instanceof BlockHitResult b && b.getType() == HitResult.Type.BLOCK) {
+                      BlockPos pos = b.getBlockPos();
+                      BlockState st = mc.level.getBlockState(pos);
+                      name = st.getBlock().getName().getString();
+                      ns = BuiltInRegistries.BLOCK.getKey(st.getBlock()).getNamespace();
+                      info = mc.player.hasCorrectToolForDrops(st) ? "§aBisa dipanen" : "§cAlat kurang tepat";
+                      icon = new ItemStack(st.getBlock().asItem());
+                  } else if (mc.hitResult instanceof EntityHitResult e) {
+                      name = e.getEntity().getDisplayName().getString();
+                      ns = BuiltInRegistries.ENTITY_TYPE.getKey(e.getEntity().getType()).getNamespace();
+                      info = e.getEntity() instanceof LivingEntity l
+                              ? String.format("§cHP %.1f / %.1f", l.getHealth(), l.getMaxHealth()) : "Entity";
+                  } else return;
+
+                  String mod = "§9" + FabricLoader.getInstance().getModContainer(ns)
+                          .map(c -> c.getMetadata().getName()).orElse(ns);
+                  int w = Math.max(mc.font.width(name), Math.max(mc.font.width(info), mc.font.width(mod))) + 30;
+                  int x = (g.guiWidth() - w) / 2;
+                  g.fill(x, 4, x + w, 38, 0xC0101010);
+                  g.renderItem(icon, x + 5, 13);
+                  g.drawString(mc.font, name, x + 25, 8, 0xFFFFFFFF, true);
+                  g.drawString(mc.font, info, x + 25, 18, 0xFFCCCCCC, true);
+                  g.drawString(mc.font, mod, x + 25, 28, 0xFFFFFFFF, true);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/SettingsScreen.java <<'EOF'
+          package id.holdlite;
+
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.AbstractSliderButton;
+          import net.minecraft.client.gui.components.Button;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.util.Mth;
+
+          public class SettingsScreen extends Screen {
+              private static int hand = 0, ctx = 0, page = 0;
+              private static final String[] NAMES = {"Sideways", "Up / Down", "Forward / Back", "Arm Scale", "Pitch", "Yaw", "Roll"};
+              private static final float[] MIN = {-1, -1, -1, 0.3f, -180, -180, -180};
+              private static final float[] MAX = {1, 1, 1, 2, 180, 180, 180};
+
+              public SettingsScreen() {
+                  super(Component.literal("Hold Lite Settings"));
+              }
+
+              private void btn(String text, boolean active, int x, int y, int w, Runnable r) {
+                  addRenderableWidget(Button.builder(Component.literal(active ? "§a" + text : text), b -> {
+                      r.run();
+                      rebuildWidgets();
+                  }).bounds(x, y, w, 18).build());
+              }
+
+              @Override
+              protected void init() {
+                  Config c = Config.I;
+                  btn("Tangan", page == 0, 6, 23, 112, () -> page = 0);
+                  btn("Fitur", page == 1, 122, 23, 112, () -> page = 1);
+                  if (page == 0) {
+                      btn("Main", hand == 0, 6, 45, 54, () -> hand = 0);
+                      btn("Off", hand == 1, 62, 45, 54, () -> hand = 1);
+                      String[] tabs = {"All", "Item", "Empty"};
+                      for (int i = 0; i < 3; i++) {
+                          final int n = i;
+                          btn(tabs[i], ctx == i, 122 + i * 38, 45, 36, () -> ctx = n);
+                      }
+                      for (int i = 0; i < 7; i++) {
+                          final int n = i;
+                          int x = 6 + (i % 2) * 116, y = 67 + (i / 2) * 22;
+                          addRenderableWidget(new Slider(x, y, 94, n));
+                          btn("R", false, x + 96, y + 1, 16, () -> c.p[hand][ctx][n] = Config.defaults()[n]);
+                      }
+                      btn("Mirror Hand", false, 122, 133, 112, () -> {
+                          float[] copy = c.p[hand][ctx].clone();
+                          copy[0] = -copy[0];
+                          copy[5] = -copy[5];
+                          copy[6] = -copy[6];
+                          c.p[1 - hand][ctx] = copy;
+                      });
+                  } else {
+                      String[] label = {"Posisi tangan", "Animasi ayun", "Info blok", "FPS HUD", "3D block", "Rainbow line", "RGB XP bar"};
+                      boolean[] on = {c.hand, c.sway, c.jade, c.fps, c.block3d, c.rainbow, c.rgbXp};
+                      for (int i = 0; i < 7; i++) {
+                          final int n = i;
+                          btn(label[i] + (on[i] ? ": ON" : ": OFF"), on[i], 6 + (i % 2) * 116, 46 + (i / 2) * 22, 112, () -> {
+                              switch (n) {
+                                  case 0 -> c.hand = !c.hand;
+                                  case 1 -> c.sway = !c.sway;
+                                  case 2 -> c.jade = !c.jade;
+                                  case 3 -> c.fps = !c.fps;
+                                  case 4 -> c.block3d = !c.block3d;
+                                  case 5 -> c.rainbow = !c.rainbow;
+                                  default -> c.rgbXp = !c.rgbXp;
+                              }
+                          });
+                      }
+                      btn("Daftar item (JEI)", false, 122, 112, 112, () -> minecraft.execute(() -> minecraft.setScreen(new ItemsScreen())));
+                  }
+                  btn("Reset Page", false, 6, height - 22, 74, () -> {
+                      if (page == 0) c.p[hand][ctx] = Config.defaults();
+                      else c.hand = c.sway = c.jade = c.fps = c.block3d = c.rainbow = c.rgbXp = true;
+                  });
+                  btn("Reset All", false, 83, height - 22, 74, () -> {
+                      Config.I = new Config();
+                      for (float[][] h : Config.I.p)
+                          for (int i = 0; i < 3; i++) h[i] = Config.defaults();
+                  });
+                  btn("§aDone", false, 160, height - 22, 74, () -> minecraft.execute(this::onClose));
+              }
+
+              @Override
+              public void renderBackground(GuiGraphics g, int mx, int my, float delta) {
+                  // dikosongkan agar ada live preview
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float delta) {
+                  g.fill(0, 0, width, 20, 0xF0151515);
+                  g.fill(3, 21, 237, height, 0xB0202830);
+                  g.drawCenteredString(font, title, width / 2, 6, 0xFFFFFFFF);
+                  g.drawString(font, "§aLive preview", width - 76, 26, 0xFFFFFFFF, true);
+                  super.render(g, mx, my, delta);
+              }
+
+              @Override
+              public void onClose() {
+                  Config.save();
+                  super.onClose();
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+
+              private static class Slider extends AbstractSliderButton {
+                  private final int n;
+
+                  Slider(int x, int y, int w, int n) {
+                      super(x, y, w, 20, Component.empty(),
+                              (Config.I.p[hand][ctx][n] - MIN[n]) / (MAX[n] - MIN[n]));
+                      this.n = n;
+                      updateMessage();
+                  }
+
+                  @Override
+                  protected void updateMessage() {
+                      float v = Config.I.p[hand][ctx][n];
+                      String s = n >= 4 ? Math.round(v) + "°" : String.format("%.2f", v);
+                      setMessage(Component.literal(NAMES[n] + ": " + s));
+                  }
+
+                  @Override
+                  protected void applyValue() {
+                      Config.I.p[hand][ctx][n] = (float) Mth.lerp(value, MIN[n], MAX[n]);
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/ItemsScreen.java <<'EOF'
+          package id.holdlite;
+
+          import java.util.*;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.components.EditBox;
+          import net.minecraft.client.gui.screens.Screen;
+          import net.minecraft.client.input.MouseButtonEvent;
+          import net.minecraft.core.registries.BuiltInRegistries;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.util.context.ContextMap;
+          import net.minecraft.world.item.Item;
+          import net.minecraft.world.item.ItemStack;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.item.crafting.display.*;
+
+          public class ItemsScreen extends Screen {
+              private final List<ItemStack> shown = new ArrayList<>();
+              private final List<RecipeDisplay> found = new ArrayList<>();
+              private ItemStack selected = ItemStack.EMPTY, hover = ItemStack.EMPTY;
+              private int page = 0, recipe = 0;
+
+              public ItemsScreen() {
+                  super(Component.literal("Daftar Item"));
+              }
+
+              private int cols() { return Math.max(1, (width - 140) / 18); }
+              private int perPage() { return cols() * Math.max(1, (height - 40) / 18); }
+
+              @Override
+              protected void init() {
+                  EditBox box = new EditBox(font, 8, 6, 160, 18, Component.literal("Cari"));
+                  box.setResponder(this::filter);
+                  addRenderableWidget(box);
+                  setInitialFocus(box);
+                  filter("");
+              }
+
+              private void filter(String q) {
+                  shown.clear();
+                  page = 0;
+                  for (Item item : BuiltInRegistries.ITEM) {
+                      if (item == Items.AIR) continue;
+                      ItemStack s = new ItemStack(item);
+                      if (s.getHoverName().getString().toLowerCase().contains(q.toLowerCase())) shown.add(s);
+                  }
+              }
+
+              private static List<SlotDisplay> inputs(RecipeDisplay d) {
+                  if (d instanceof ShapedCraftingRecipeDisplay r) return r.ingredients();
+                  if (d instanceof ShapelessCraftingRecipeDisplay r) return r.ingredients();
+                  if (d instanceof FurnaceRecipeDisplay r) return List.of(r.ingredient());
+                  if (d instanceof StonecutterRecipeDisplay r) return List.of(r.input());
+                  if (d instanceof SmithingRecipeDisplay r) return List.of(r.template(), r.base(), r.addition());
+                  return List.of();
+              }
+
+              private void lookup(ItemStack target, boolean uses) {
+                  selected = target;
+                  found.clear();
+                  recipe = 0;
+                  ContextMap ctx = SlotDisplayContext.fromLevel(minecraft.level);
+                  for (var col : minecraft.player.getRecipeBook().getCollections())
+                      for (var entry : col.getRecipes()) {
+                          RecipeDisplay d = entry.display();
+                          boolean ok = uses
+                                  ? inputs(d).stream().anyMatch(in -> in.resolveForStacks(ctx).stream().anyMatch(s -> s.is(target.getItem())))
+                                  : d.result().resolveForStacks(ctx).stream().anyMatch(s -> s.is(target.getItem()));
+                          if (ok) found.add(d);
+                      }
+              }
+
+              @Override
+              public boolean mouseClicked(MouseButtonEvent e, boolean dbl) {
+                  if (super.mouseClicked(e, dbl)) return true;
+                  if (!hover.isEmpty()) {
+                      lookup(hover, e.button() == 1);
+                      return true;
+                  }
+                  if (e.x() < 130 && !found.isEmpty()) {
+                      recipe = (recipe + 1) % found.size();
+                      return true;
+                  }
+                  return false;
+              }
+
+              @Override
+              public boolean mouseScrolled(double mx, double my, double sx, double sy) {
+                  int pages = Math.max(1, (shown.size() + perPage() - 1) / perPage());
+                  page = Math.floorMod(page - (int) Math.signum(sy), pages);
+                  return true;
+              }
+
+              private void slot(GuiGraphics g, ItemStack s, int x, int y, int mx, int my) {
+                  g.fill(x, y, x + 17, y + 17, 0x80555555);
+                  g.renderItem(s, x, y);
+                  if (mx >= x && mx < x + 18 && my >= y && my < y + 18 && !s.isEmpty()) {
+                      hover = s;
+                      g.setTooltipForNextFrame(font, s, mx, my);
+                  }
+              }
+
+              @Override
+              public void render(GuiGraphics g, int mx, int my, float delta) {
+                  super.render(g, mx, my, delta);
+                  hover = ItemStack.EMPTY;
+                  g.drawString(font, "Klik: resep | Kanan: kegunaan | Scroll/‹›", 176, 11, 0xFFAAAAAA, true);
+                  int n = cols(), start = page * perPage();
+                  for (int i = 0; i < perPage() && start + i < shown.size(); i++)
+                      slot(g, shown.get(start + i), 136 + (i % n) * 18, 30 + (i / n) * 18, mx, my);
+
+                  if (selected.isEmpty()) return;
+                  slot(g, selected, 8, 30, mx, my);
+                  if (found.isEmpty()) {
+                      g.drawString(font, "Resep belum ada", 8, 52, 0xFFFF7777, true);
+                      return;
+                  }
+                  RecipeDisplay d = found.get(recipe % found.size());
+                  ContextMap ctx = SlotDisplayContext.fromLevel(minecraft.level);
+                  int w = d instanceof ShapedCraftingRecipeDisplay r ? r.width() : 3;
+                  List<SlotDisplay> in = inputs(d);
+                  for (int i = 0; i < in.size(); i++)
+                      slot(g, in.get(i).resolveForFirstStack(ctx), 8 + (i % w) * 18, 54 + (i / w) * 18, mx, my);
+                  g.drawString(font, "=>", 66, 76, 0xFFFFFFFF, true);
+                  slot(g, d.result().resolveForFirstStack(ctx), 82, 72, mx, my);
+                  g.drawString(font, (recipe + 1) + "/" + found.size() + " (klik sini)", 8, 114, 0xFFFFFFFF, true);
+              }
+
+              @Override
+              public boolean isPauseScreen() {
+                  return false;
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/mixin/HandMixin.java <<'EOF'
+          package id.holdlite.mixin;
+
+          import com.mojang.blaze3d.vertex.PoseStack;
+          import com.mojang.math.Axis;
+          import id.holdlite.Config;
+          import net.minecraft.client.player.AbstractClientPlayer;
+          import net.minecraft.client.renderer.ItemInHandRenderer;
+          import net.minecraft.client.renderer.texture.OverlayTexture;
+          import net.minecraft.world.entity.LivingEntity;
+          import net.minecraft.world.item.BlockItem;
+          import net.minecraft.world.item.ItemDisplayContext;
+          import net.minecraft.world.level.block.RenderShape;
+          import net.minecraft.world.level.block.state.BlockState;
+          import net.minecraft.client.renderer.SubmitNodeCollector;
+          import net.minecraft.world.InteractionHand;
+          import net.minecraft.world.entity.HumanoidArm;
+          import net.minecraft.world.item.ItemStack;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ItemInHandRenderer.class)
+          public class HandMixin {
+              @Inject(method = "renderArmWithItem", at = @At("HEAD"))
+              private void holdlite$before(AbstractClientPlayer player, float tick, float pitch, InteractionHand hand,
+                      float swing, ItemStack stack, float equip, PoseStack pose, SubmitNodeCollector out, int light,
+                      CallbackInfo ci) {
+                  pose.pushPose();
+                  Config c = Config.I;
+                  int h = hand == InteractionHand.MAIN_HAND ? 0 : 1;
+                  HumanoidArm arm = h == 0 ? player.getMainArm() : player.getMainArm().getOpposite();
+                  float side = arm == HumanoidArm.RIGHT ? 1 : -1;
+                  if (c.sway) pose.translate(0, (float) Math.sin((player.tickCount + tick) * 0.08) * 0.008f, 0);
+                  if (!c.hand) return;
+                  float[] a = c.p[h][0], b = c.p[h][stack.isEmpty() ? 2 : 1];
+                  float px = side * 0.56f, py = -0.52f, pz = -0.72f;
+                  pose.translate(px + a[0] + b[0], py + a[1] + b[1], pz - a[2] - b[2]);
+                  pose.mulPose(Axis.XP.rotationDegrees(a[4] + b[4]));
+                  pose.mulPose(Axis.YP.rotationDegrees(a[5] + b[5]));
+                  pose.mulPose(Axis.ZP.rotationDegrees(a[6] + b[6]));
+                  float s = a[3] * b[3];
+                  pose.scale(s, s, s);
+                  pose.translate(-px, -py, -pz);
+              }
+
+              @Inject(method = "renderArmWithItem", at = @At("RETURN"))
+              private void holdlite$after(AbstractClientPlayer player, float tick, float pitch, InteractionHand hand,
+                      float swing, ItemStack stack, float equip, PoseStack pose, SubmitNodeCollector out, int light,
+                      CallbackInfo ci) {
+                  pose.popPose();
+              }
+
+              @Inject(method = "renderItem", at = @At("HEAD"), cancellable = true)
+              private void holdlite$block(LivingEntity entity, ItemStack stack, ItemDisplayContext context,
+                      PoseStack pose, SubmitNodeCollector out, int light, CallbackInfo ci) {
+                  if (!Config.I.block3d || !context.firstPerson() || !(stack.getItem() instanceof BlockItem item)) return;
+                  BlockState state = item.getBlock().defaultBlockState();
+                  // blok penuh sudah 3D di vanilla, jadi hanya blok kecil/pipih yang diganti
+                  if (state.isSolidRender() || state.getRenderShape() != RenderShape.MODEL) return;
+                  pose.pushPose();
+                  pose.mulPose(Axis.YP.rotationDegrees(45));
+                  pose.scale(0.4f, 0.4f, 0.4f);
+                  pose.translate(-0.5f, -0.2f, -0.5f);
+                  out.submitBlock(pose, state, light, OverlayTexture.NO_OVERLAY, 0);
+                  pose.popPose();
+                  ci.cancel();
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/mixin/OutlineMixin.java <<'EOF'
+          package id.holdlite.mixin;
+
+          import id.holdlite.Config;
+          import net.minecraft.client.renderer.LevelRenderer;
+          import net.minecraft.util.Mth;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+
+          @Mixin(LevelRenderer.class)
+          public class OutlineMixin {
+              @ModifyVariable(method = "renderHitOutline", at = @At("HEAD"), argsOnly = true)
+              private int holdlite$rainbow(int color) {
+                  if (!Config.I.rainbow) return color;
+                  float hue = (System.currentTimeMillis() % 3000) / 3000f;
+                  return 0xFF000000 | Mth.hsvToRgb(hue, 1, 1);
+              }
+          }
+          EOF
+
+          cat > src/main/java/id/holdlite/mixin/XpMixin.java <<'EOF'
+          package id.holdlite.mixin;
+
+          import id.holdlite.Config;
+          import net.minecraft.client.DeltaTracker;
+          import net.minecraft.client.Minecraft;
+          import net.minecraft.client.gui.GuiGraphics;
+          import net.minecraft.client.gui.contextualbar.ExperienceBarRenderer;
+          import net.minecraft.util.Mth;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(ExperienceBarRenderer.class)
+          public class XpMixin {
+              @Inject(method = "renderBackground", at = @At("TAIL"))
+              private void holdlite$rgb(GuiGraphics g, DeltaTracker delta, CallbackInfo ci) {
+                  Minecraft mc = Minecraft.getInstance();
+                  if (!Config.I.rgbXp || mc.player == null) return;
+                  int x = (g.guiWidth() - 182) / 2, y = g.guiHeight() - 29;
+                  int filled = (int) (mc.player.experienceProgress * 182);
+                  float time = (System.currentTimeMillis() % 4000) / 4000f;
+                  for (int i = 0; i < filled; i += 2) {
+                      int color = 0xFF000000 | Mth.hsvToRgb((time + i / 182f) % 1f, 1, 1);
+                      g.fill(x + i, y + 1, x + Math.min(i + 2, filled), y + 4, color);
+                  }
+              }
+          }
+          EOF
+
+      - name: Build
+        run: gradle build --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: holdlite-jar
+          path: build/libs/*.jar
